@@ -1682,7 +1682,12 @@ def create_vtable_struct(sptr, name, vtable_offset, parent_name=None):
 
 
 # syntax sugar: make_struct("S40") creates struct of size 0x40
+#               make_struct(0x40) - same
 def make_struct(name, struct_size = None, parent_name = None, use_qword = True):
+    if isinstance(name, int):
+        struct_size = name
+        name = "S" + format(struct_size, "X")
+
     struc = utils.get_or_create_struct(name, parent_name=parent_name)
 
     if struct_size is None:

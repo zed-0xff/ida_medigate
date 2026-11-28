@@ -240,6 +240,7 @@ def add_to_struct(
             i += 1
             if i > 250:
                 return -1, None
+        # if it fails here then try to set Options -> Compiler -> Source parser to "legacy"
         ret_val = struct.add_udm(formatted_member_name, member_type, offset, flag) # will raise error on duplicate names
         member: ida_typeinf.udm_t = struct.get_udm_by_offset(offset)
         while ret_val != 0:
@@ -333,17 +334,15 @@ def get_or_create_struct_id(struct_name, is_union=False, is_class=False, parent_
     except ValueError as e:
         return create_struct_id(struct_name, is_union=is_union, is_class=is_class, parent_name=parent_name)
 
-
 def create_struct_id(struct_name, is_union=False, is_class=False, parent_name=None, ntf_flags=0):
+    struct_name = str(struct_name)
+    if parent_name is not None:
+        parent_name = str(parent_name)
+
     type_info = ida_typeinf.tinfo_t()
     if is_class or parent_name:
         # XXX is there a way to create class without parse() ?
-        decl = None
-        if is_class:
-            decl = "class "
-        else:
-            decl = "struct "
-        decl += struct_name
+        decl = ("class " if is_class else "struct ") + struct_name
         if parent_name:
             decl += " : " + parent_name
         decl += " {}"
@@ -355,7 +354,12 @@ def create_struct_id(struct_name, is_union=False, is_class=False, parent_name=No
         if not type_info.create_udt(udt):
             return
 
-    if type_info.set_named_type(None, struct_name, ntf_flags) == ida_typeinf.TERR_OK:
+    til = ida_typeinf.get_idati()
+    if ntf_flags:
+        result = type_info.set_named_type(til, struct_name, int(ntf_flags))
+    else:
+        result = type_info.set_named_type(til, struct_name)
+    if result == ida_typeinf.TERR_OK:
         return type_info.get_tid()
 
 def get_or_create_struct(struct_name, replace_forward_decl=True, is_class=False, parent_name=None):
