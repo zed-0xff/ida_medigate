@@ -61,8 +61,7 @@ def make_ptr(ea):
 
 
 def is_func(ea):
-    func: ida_funcs.func_t | None = ida_funcs.get_func(ea)
-    if func and func.start_ea == ea:
+    if ida_funcs.get_func_start(ea) == ea:
         return True
     disasm = idc.GetDisasm(ea)
     if disasm.startswith("extrn ") and not disasm.startswith("__ZTV"):
@@ -73,10 +72,7 @@ def is_func(ea):
 
 
 def get_func_start(ea):
-    func = ida_funcs.get_func(ea)
-    if not func:
-        return BADADDR
-    return func.start_ea
+    return ida_funcs.get_func_start(ea)
 
 
 def get_drefs(ea):
@@ -128,19 +124,19 @@ def get_func_type(funcea):
     @return: tuple(type, fnames)
     """
     if not is_func(funcea):
-        logging.warn("%08X is not a func", funcea)
+        logging.warning("%08X is not a func", funcea)
         return None
     funcea = get_func_start(funcea)
     try:
         xfunc = ida_hexrays.decompile(funcea)
         return xfunc.type.serialize()[:-1]
     except ida_hexrays.DecompilationFailure as ex:
-        logging.warn(
+        logging.warning(
             "Couldn't decompile func at %08X: %s, getting or guessing func type from ea", funcea, ex
         )
         return get_or_guess_tinfo(funcea)
     except AttributeError as ex:
-        logging.warn(
+        logging.warning(
             "Couldn't decompile func at %08X: %s, getting or guessing func type from ea", funcea, ex
         )
         return get_or_guess_tinfo(funcea)
@@ -366,7 +362,7 @@ def get_or_create_struct(struct_name, replace_forward_decl=True, is_class=False,
     struct_id = get_or_create_struct_id(struct_name, is_class=is_class, parent_name=parent_name)
     t = ida_typeinf.tinfo_t(tid=struct_id)
     if replace_forward_decl and t and t.is_forward_decl() and t.get_size() == BADADDR:
-        logging.warn("Struct %s is forward decl, replacing with a regular struct", struct_name)
+        logging.warning("Struct %s is forward decl, replacing with a regular struct", struct_name)
         struct_id = create_struct_id(struct_name, is_class=is_class, parent_name=parent_name, ntf_flags=ida_typeinf.NTF_REPLACE)
         t = ida_typeinf.tinfo_t(tid=struct_id)
     return t

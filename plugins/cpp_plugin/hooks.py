@@ -55,8 +55,10 @@ class CPPHooks(ida_idp.IDB_Hooks):
         return 0
 
     def func_updated(self, pfn):
-        logging.info(f"in func_updated({pfn=})")
-        func, args_list = cpp_utils.post_func_type_change(pfn)
+        # IDB_Hooks.func_updated receives a func_t*, not an address
+        ea = pfn.start_ea if hasattr(pfn, "start_ea") else pfn
+        logging.info(f"in func_updated({ea=})")
+        func, args_list = cpp_utils.post_func_type_change(ea)
         self.unhook()
         for args in args_list:
             func(*args)
@@ -95,11 +97,11 @@ class CPPHooks(ida_idp.IDB_Hooks):
             if res != -1:
                 m, name, sptr = res
                 if sptr.is_frame():
-                    func = ida_funcs.get_func(ida_frame.get_func_by_frame(sptr.id))
-                    if func is not None:
-                        return self.func_updated(func)
+                    func_ea = ida_funcs.get_func_start(ida_frame.get_func_by_frame(sptr.id))
+                    if func_ea != BADADDR:
+                        return self.func_updated(func_ea)
             elif utils.is_func(ea):
-                return self.func_updated(ida_funcs.get_func(ea))
+                return self.func_updated(ida_funcs.get_func_start(ea))
         return 0
 
 

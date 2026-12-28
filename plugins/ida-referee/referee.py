@@ -241,7 +241,7 @@ class Referee(idaapi.plugin_t):
     def term(self):
         if self.inited:
             if not idaapi.remove_hexrays_callback(callback):
-                log.warn("Failed to remove hexrays callback")
+                log.warning("Failed to remove hexrays callback")
             idaapi.term_hexrays_plugin()
 
 

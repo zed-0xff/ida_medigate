@@ -70,8 +70,14 @@ def get_vtable_line(ea, stop_ea=None, ignore_list=None):
     if func_ea in ignore_list:
         return None, 0
 
+    # Check the target's name, not the line text: IDA appends comments such as
+    # "; /usr/lib/libc++.1.dylib" to lines pointing at imports.
+    target_name = ida_name.get_name(func_ea) or ""
     disasm = idc.GetDisasm(ea)
-    is_pure_func = disasm.endswith("_pure_virtual") or disasm.endswith("_purecall")
+    is_pure_func = any(
+        n.endswith(("_pure_virtual", "_purecall"))
+        for n in (target_name, disasm.split(";")[0].strip())
+    )
     if not is_pure_func:
         if not utils.is_func(func_ea):
             func_ea -= 1 # ARM: function pointers point to func_start+1
@@ -1182,8 +1188,7 @@ def post_struct_member_type_change(member):
 
 
 @batchmode
-def post_func_type_change(pfn):
-    ea = pfn.start_ea
+def post_func_type_change(ea):
     xrefs = idautils.XrefsTo(ea, ida_xref.XREF_USER)
     xrefs = list(filter(lambda x: x.type == ida_xref.dr_I and x.user == 1, xrefs))
     args_list = []
@@ -1223,7 +1228,7 @@ def fix_userpurge(funcea, flags=ida_typeinf.TINFO_DEFINITE):
     typestr = re.sub(r"\@\<\w+\>", "", typestr)
     py_type = idc.parse_decl(typestr, idc.PT_SILENT)
     if not py_type:
-        logging.warn("%08X Failed to fix userpurge", funcea)
+        logging.warning("%08X Failed to fix userpurge", funcea)
         return False
     return idc.apply_type(funcea, py_type[1:], flags)
 
@@ -1772,6 +1777,10 @@ def make_vtable(
     _get_vtable_line=get_vtable_line,
     overwrite=False,
 ):
+    if isinstance(class_name, int) and struct_size is None:
+        struct_size = class_name
+        class_name = "C" + format(struct_size, "X")
+
     if isinstance(struct_size, str) and parent_name is None:
         parent_name = struct_size
         struct_size = None
