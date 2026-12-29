@@ -68,6 +68,9 @@ def is_func(ea):
         # extrn __ZN16SteamThreadTools7CThread4InitEv - SteamThreadTools::CThread::Init(void)
         # extrn __ZTVNSt3__18ios_baseE                - vtable for std::ios_base
         return True
+    if disasm.startswith("IMPORT ") and "(" in disasm and ")" in disasm:
+        # IMPORT ASocket::writeInt(int)
+        return True
     return None
 
 

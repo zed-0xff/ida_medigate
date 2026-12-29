@@ -1,5 +1,9 @@
+import ast
 import logging
+import re
+import operator
 import pathlib
+import ida_dirtree
 import ida_frame
 import ida_funcs
 import ida_hexrays
@@ -103,6 +107,198 @@ class CPPHooks(ida_idp.IDB_Hooks):
             elif utils.is_func(ea):
                 return self.func_updated(ida_funcs.get_func_start(ea))
         return 0
+
+
+SET_SIZE_ACTION = "medigate:set_struct_size"
+EDIT_CMT_ACTION = "medigate:edit_type_comment"
+EDIT_CMT_ACTION_ALT = "medigate:edit_type_comment_alt"  # "÷" == Option+/ on a Mac keyboard
+TYPE_WIDGETS = (
+    ida_kernwin.BWN_TILIST,
+    ida_kernwin.BWN_TITREE,
+    ida_kernwin.BWN_TIL_VIEW,
+)
+
+
+def _selected_tinfo(ctx):
+    """tinfo_t of the type selected in a type window, or None.
+
+    Tries ctx.type_ref first, then the Local Types dirtree selection (the
+    tree/list views don't fill type_ref)."""
+    ref = getattr(ctx, "type_ref", None)
+    if ref is not None and ref.tif is not None:
+        return ref.tif
+    sel = getattr(ctx, "dirtree_selection", None)
+    if sel is None or len(sel) == 0:
+        return None
+    dt = ida_dirtree.get_std_dirtree(ida_dirtree.DIRTREE_LOCAL_TYPES)
+    de = dt.resolve_cursor(sel[0])
+    if not de.valid() or de.isdir:
+        return None
+    til = ida_typeinf.get_idati()
+    name = ida_typeinf.get_numbered_type_name(til, de.idx)
+    if not name:
+        return None
+    tif = ida_typeinf.tinfo_t()
+    if not tif.get_named_type(til, name):
+        return None
+    return tif
+
+
+def _struct_ref(ctx):
+    """Return the tinfo_t of the struct under the cursor (also body-less/forward-declared ones), or None."""
+    tif = _selected_tinfo(ctx)
+    if tif is not None and (tif.is_struct() or tif.is_forward_decl()):
+        return tif
+    return None
+
+
+class _TypeActionHandler(ida_kernwin.action_handler_t):
+    def update(self, ctx):
+        # the shortcut is global, so enable only in Local Types
+        if ctx.widget_type not in TYPE_WIDGETS and "Local Types" not in (ctx.widget_title or ""):
+            return ida_kernwin.AST_DISABLE_FOR_WIDGET
+        if _struct_ref(ctx) is not None:
+            return ida_kernwin.AST_ENABLE_FOR_WIDGET
+        return ida_kernwin.AST_DISABLE_FOR_WIDGET
+
+
+def _strip_cmt_prefix(text):
+    """IDA adds the "// " itself when it shows a type comment; never store it."""
+    return "\n".join(re.sub(r"^\s*//\s?", "", line) for line in text.split("\n"))
+
+
+class EditTypeCommentHandler(_TypeActionHandler):
+    def activate(self, ctx):
+        tif = _struct_ref(ctx)
+        if tif is None:
+            return 0
+        name = tif.get_type_name()
+        cur = tif.get_type_cmt() or ""
+        # one-line input: real newlines are shown/typed as a literal "\n"
+        new = ida_kernwin.ask_str(cur.replace("\n", "\\n"), ida_kernwin.HIST_CMT, f'Set "type" comment for {name}:')
+        if new is None:
+            return 0
+        new = new.replace("\\n", "\n")
+        if new == cur:
+            return 0
+        rc = tif.set_type_cmt(new)
+        if rc != ida_typeinf.TERR_OK:
+            print(f"[!] {name}: set_type_cmt failed: {ida_typeinf.tinfo_errstr(rc)}")
+            return 0
+        return 1
+
+
+def _selected_struct_tifs(ctx):
+    """All struct tinfo_t's selected in a type window (several in the Local Types tree), else the single one."""
+    sel = getattr(ctx, "dirtree_selection", None)
+    out = []
+    if sel is not None and len(sel) > 0:
+        dt = ida_dirtree.get_std_dirtree(ida_dirtree.DIRTREE_LOCAL_TYPES)
+        til = ida_typeinf.get_idati()
+        for i in range(len(sel)):
+            de = dt.resolve_cursor(sel[i])
+            if not de.valid() or de.isdir:
+                continue
+            name = ida_typeinf.get_numbered_type_name(til, de.idx)
+            tif = ida_typeinf.tinfo_t()
+            if name and tif.get_named_type(til, name) and (tif.is_struct() or tif.is_forward_decl()):
+                out.append(tif)
+    if not out:
+        tif = _struct_ref(ctx)
+        if tif is not None:
+            out.append(tif)
+    return out
+
+
+_BIN_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv, ast.Div: operator.floordiv, ast.Mod: operator.mod,
+    ast.LShift: operator.lshift, ast.RShift: operator.rshift,
+    ast.BitOr: operator.or_, ast.BitAnd: operator.and_, ast.BitXor: operator.xor,
+    ast.Pow: operator.pow,
+}
+_UN_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg, ast.Invert: operator.invert}
+
+
+def eval_int_expr(text):
+    """Evaluate an integer expression like '4*3', '0x10+8', '(1<<8)-4'. Raises ValueError on anything else."""
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, int) and not isinstance(n.value, bool):
+            return n.value
+        if isinstance(n, ast.BinOp) and type(n.op) in _BIN_OPS:
+            return _BIN_OPS[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _UN_OPS:
+            return _UN_OPS[type(n.op)](ev(n.operand))
+        raise ValueError("unsupported expression")
+    try:
+        return ev(ast.parse(text.strip(), mode="eval"))
+    except (SyntaxError, ZeroDivisionError, OverflowError, TypeError) as e:
+        raise ValueError(str(e))
+
+
+class SetStructSizeHandler(_TypeActionHandler):
+    def update(self, ctx):
+        if ctx.widget_type not in TYPE_WIDGETS and "Local Types" not in (ctx.widget_title or ""):
+            return ida_kernwin.AST_DISABLE_FOR_WIDGET
+        return ida_kernwin.AST_ENABLE_FOR_WIDGET if _selected_struct_tifs(ctx) else ida_kernwin.AST_DISABLE_FOR_WIDGET
+
+    def activate(self, ctx):
+        tifs = _selected_struct_tifs(ctx)
+        if not tifs:
+            return 0
+
+        def cur_size(tif):
+            sz = tif.get_size()
+            return 0 if sz == BADADDR or tif.is_forward_decl() else sz
+
+        sizes = set(cur_size(t) for t in tifs)
+        cur = sizes.pop() if len(sizes) == 1 else None
+        what = tifs[0].get_type_name() if len(tifs) == 1 else f"{len(tifs)} types"
+        default = f"0x{cur:X}" if cur is not None else ""
+        cur_txt = f"0x{cur:X}" if cur is not None else "mixed"
+        answer = ida_kernwin.ask_str(default, 0, f"New size for {what} (current: {cur_txt}; expressions allowed)")
+        if not answer:
+            return 0
+        try:
+            new_size = eval_int_expr(answer)
+        except ValueError:
+            print(f"[!] set size: bad number {answer!r}")
+            return 0
+        if new_size < 0:
+            return 0
+        for tif in tifs:
+            name = tif.get_type_name()
+            old = cur_size(tif)
+            res = cpp_utils.set_struct_size(name, new_size)
+            print(f"[+] {name}: size 0x{old:X} -> 0x{res:X}")
+        return 1
+
+
+class CPPPopupHooks(ida_kernwin.UI_Hooks):
+    """Adds 'Set size...' to the right-click menu of the types windows/lists."""
+
+    def __init__(self):
+        super().__init__()
+        for name, label, handler, shortcut in (
+            (SET_SIZE_ACTION, "Set size...", SetStructSizeHandler(), "Alt+S"),
+            (EDIT_CMT_ACTION, 'Set "type" comment...', EditTypeCommentHandler(), "Alt+/"),
+            (EDIT_CMT_ACTION_ALT, 'Set "type" comment... (Option+/)', EditTypeCommentHandler(), "÷"),
+        ):
+            ida_kernwin.register_action(
+                ida_kernwin.action_desc_t(name, label, handler, shortcut)
+            )
+
+    def finish_populating_widget_popup(self, widget, popup_handle, ctx=None):
+        wt = ida_kernwin.get_widget_type(widget)
+        title = ida_kernwin.get_widget_title(widget)
+        if wt not in TYPE_WIDGETS and "Local Types" not in (title or ""):
+            return  # dirtree fallback below only knows the Local Types tree
+        if ctx is None or _struct_ref(ctx) is None:
+            return
+        ida_kernwin.attach_action_to_popup(widget, popup_handle, SET_SIZE_ACTION, None)
+        ida_kernwin.attach_action_to_popup(widget, popup_handle, EDIT_CMT_ACTION, None)
 
 
 class CPPUIHooks(ida_kernwin.View_Hooks):

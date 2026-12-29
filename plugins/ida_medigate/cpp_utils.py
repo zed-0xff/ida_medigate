@@ -1688,6 +1688,9 @@ def create_vtable_struct(sptr, name, vtable_offset, parent_name=None):
 
 # syntax sugar: make_struct("S40") creates struct of size 0x40
 #               make_struct(0x40) - same
+MAKE_STRUCT_CHUNK = 0x1000
+
+
 def make_struct(name, struct_size = None, parent_name = None, use_qword = True):
     if isinstance(name, int):
         struct_size = name
@@ -1711,29 +1714,80 @@ def make_struct(name, struct_size = None, parent_name = None, use_qword = True):
     bt_int16 = ida_typeinf.tinfo_t(ida_typeinf.BT_INT16)
     bt_int08 = ida_typeinf.tinfo_t(ida_typeinf.BT_INT8)
 
-    while cur_size < struct_size:
+    def add_field(tif, size):
+        nonlocal cur_size
         field_name = "field_" + format(cur_size, "X")
-        cur_offset = cur_size * utils.BYTE_SIZE
+        r = utils.add_to_struct(struc, field_name, tif, cur_size * utils.BYTE_SIZE)
+        if r:
+            cur_size += size
+        return r
 
+    unit = 8 if use_qword and utils.WORD_LEN == 8 else 4
+    if struct_size - cur_size >= MAKE_STRUCT_CHUNK:
+        # Big gap: align to `unit`, then fill with MAKE_STRUCT_CHUNK-sized arrays
+        while cur_size % unit:
+            if cur_size % 2:
+                ok = add_field(bt_int08, 1)
+            elif cur_size % 4:
+                ok = add_field(bt_int16, 2)
+            else:
+                ok = add_field(bt_int32, 4)
+            if not ok:
+                return cur_size
+        elem = bt_int64 if unit == 8 else bt_int32
+        chunk_tif = ida_typeinf.tinfo_t()
+        chunk_tif.create_array(elem, MAKE_STRUCT_CHUNK // unit)
+        while struct_size - cur_size >= MAKE_STRUCT_CHUNK:
+            if not add_field(chunk_tif, MAKE_STRUCT_CHUNK):
+                return cur_size
+
+    # Tail (or small struct): regular algorithm
+    while cur_size < struct_size:
         if use_qword and struct_size - cur_size >= 8 and utils.WORD_LEN == 8:
-            r = utils.add_to_struct(struc, field_name, bt_int64, cur_offset)
-            cur_size += 8
-
+            r = add_field(bt_int64, 8)
         elif struct_size - cur_size >= 4:
-            r = utils.add_to_struct(struc, field_name, bt_int32, cur_offset)
-            cur_size += 4
-
+            r = add_field(bt_int32, 4)
         elif struct_size - cur_size >= 2:
-            r = utils.add_to_struct(struc, field_name, bt_int16, cur_offset)
-            cur_size += 2
-
-        elif struct_size - cur_size == 1:
-            r = utils.add_to_struct(struc, field_name, bt_int08, cur_offset)
-            cur_size += 1
-
+            r = add_field(bt_int16, 2)
+        else:
+            r = add_field(bt_int08, 1)
         if not r:
             break
     return cur_size
+
+
+def set_struct_size(name, new_size, use_qword=True):
+    """Grow the struct with make_struct(), or trim it to new_size bytes.
+
+    Trimming deletes every member that ends beyond new_size, then pads the
+    gap (if a deleted member started before new_size) with make_struct().
+    Returns the resulting size.
+    """
+    struc = utils.get_or_create_struct(name)
+    cur_size = struc.get_size()
+    if cur_size == ida_idaapi.BADADDR or struc.is_forward_decl():
+        cur_size = 0
+    elif cur_size == 1 and struc.get_udm(0)[0] == -1:
+        cur_size = 0  # empty struct get_size() returns 1
+    if new_size > cur_size:
+        return make_struct(name, new_size, use_qword=use_qword)
+    if new_size == cur_size:
+        return cur_size
+
+    new_bits = new_size * utils.BYTE_SIZE
+    nmembers = struc.get_udt_nmembers()
+    first_bad = nmembers
+    for i in range(nmembers):
+        _, udm = struc.get_udm(i)
+        if udm.offset + udm.size > new_bits:
+            first_bad = i
+            break
+    if first_bad < nmembers:
+        rc = struc.del_udms(first_bad, nmembers)
+        if rc != ida_typeinf.TERR_OK:
+            logging.warning("set_struct_size(%s): del_udms failed: %s", name, rc)
+            return cur_size
+    return make_struct(name, new_size, use_qword=use_qword)
 
 
 def find_structs_by_size(size = None, min_size: int = 0, ignore_prefixes: list = []):
@@ -1787,14 +1841,17 @@ def make_vtable(
 
     if not vtable_ea and not vtable_ea_stop:
         vtable_ea, vtable_ea_stop = utils.get_selected_range_or_line()
+
     vtable_struct, this_type = create_vtable_struct(
         utils.get_or_create_struct(class_name, is_class=True, parent_name=parent_name),
         class_name,
         offset_in_class * utils.BYTE_SIZE,
         parent_name=parent_name
     )
+
     if struct_size:
         make_struct(class_name, struct_size)
+
     logging.info(f"{vtable_ea=}, {vtable_ea_stop=}, ")
     update_vtable_struct(
         vtable_ea,

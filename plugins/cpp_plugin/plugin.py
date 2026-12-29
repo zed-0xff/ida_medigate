@@ -1,7 +1,7 @@
 import ida_idaapi
 import ida_kernwin
 import idaapi
-from hooks import CPPHooks, CPPUIHooks, HexRaysHooks
+from hooks import CPPHooks, CPPPopupHooks, CPPUIHooks, HexRaysHooks
 
 
 class CPPPlugin(ida_idaapi.plugin_t):
@@ -28,6 +28,7 @@ class CPPPlugin(ida_idaapi.plugin_t):
     def __init__(self):
         self.core_hook = None
         self.gui_hook = None
+        self.popup_hook = None
         self.hexrays_hooks = None
         self.hooking = False
         self.is_decompiler_on = False
@@ -42,6 +43,7 @@ class CPPPlugin(ida_idaapi.plugin_t):
             self.is_decompiler_on = True
         self.core_hook = CPPHooks(self.is_decompiler_on)
         self.gui_hook = CPPUIHooks()
+        self.popup_hook = CPPPopupHooks()
         self.hook()
         self.install_hotkey()
         keep = ida_idaapi.PLUGIN_KEEP
@@ -59,6 +61,7 @@ class CPPPlugin(ida_idaapi.plugin_t):
             self.hexrays_hooks.hook()
         self.core_hook.hook()
         self.gui_hook.hook()
+        self.popup_hook.hook()
         self.hooking = True
 
     def unhook(self):
@@ -66,6 +69,7 @@ class CPPPlugin(ida_idaapi.plugin_t):
             self.hexrays_hooks.unhook()
         self.core_hook.unhook()
         self.gui_hook.unhook()
+        self.popup_hook.unhook()
         self.hooking = False
 
     def install_hotkey(self):
