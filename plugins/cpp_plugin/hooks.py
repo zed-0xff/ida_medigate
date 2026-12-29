@@ -111,6 +111,7 @@ class CPPHooks(ida_idp.IDB_Hooks):
 
 SET_SIZE_ACTION = "medigate:set_struct_size"
 EDIT_CMT_ACTION = "medigate:edit_type_comment"
+SET_SIZE_ACTION_ALT = "medigate:set_struct_size_alt"  # "ß" == Option+S on a Mac keyboard
 EDIT_CMT_ACTION_ALT = "medigate:edit_type_comment_alt"  # "÷" == Option+/ on a Mac keyboard
 TYPE_WIDGETS = (
     ida_kernwin.BWN_TILIST,
@@ -119,11 +120,46 @@ TYPE_WIDGETS = (
 )
 
 
+def _pseudocode_tinfo(ctx):
+    """tinfo_t (struct/union, pointers and arrays stripped) of the type under the cursor in pseudocode."""
+    vu = ida_hexrays.get_widget_vdui(ctx.widget)
+    if vu is None or not vu.get_current_item(ida_hexrays.USE_KEYBOARD):
+        return None
+    item = vu.item
+    tif = None
+    if item.citype == ida_hexrays.VDI_LVAR:
+        lvar = item.get_lvar()
+        tif = lvar.tif if lvar is not None else None
+    elif item.is_citem() and item.e is not None:
+        tif = item.e.type
+    if tif is None:
+        return None
+    tif = ida_typeinf.tinfo_t(tif)  # copy
+    while tif.is_ptr() or tif.is_array():
+        tif = tif.get_pointed_object() if tif.is_ptr() else tif.get_array_element()
+    if not tif.get_type_name():
+        return None
+    # resolve typedefs/forward decls to the named type stored in the til
+    named = ida_typeinf.tinfo_t()
+    til = ida_typeinf.get_idati()
+    if not named.get_named_type(til, tif.get_type_name()):
+        return tif
+    for _ in range(8):  # follow typedef chains down to the struct
+        nxt_name = named.get_next_type_name() if named.is_typedef() else None
+        nxt = ida_typeinf.tinfo_t()
+        if not nxt_name or not nxt.get_named_type(til, nxt_name):
+            break
+        named = nxt
+    return named
+
+
 def _selected_tinfo(ctx):
     """tinfo_t of the type selected in a type window, or None.
 
     Tries ctx.type_ref first, then the Local Types dirtree selection (the
     tree/list views don't fill type_ref)."""
+    if ctx.widget_type == ida_kernwin.BWN_PSEUDOCODE:
+        return _pseudocode_tinfo(ctx)
     ref = getattr(ctx, "type_ref", None)
     if ref is not None and ref.tif is not None:
         return ref.tif
@@ -147,15 +183,18 @@ def _selected_tinfo(ctx):
 def _struct_ref(ctx):
     """Return the tinfo_t of the struct under the cursor (also body-less/forward-declared ones), or None."""
     tif = _selected_tinfo(ctx)
-    if tif is not None and (tif.is_struct() or tif.is_forward_decl()):
+    if tif is not None and (tif.is_struct() or tif.is_udt() or tif.is_forward_decl()):
+        return tif
+    # pseudocode: types reached by name (templates etc.) may not report as struct; accept any named non-enum type
+    if tif is not None and ctx.widget_type == ida_kernwin.BWN_PSEUDOCODE and tif.get_type_name() and not tif.is_enum():
         return tif
     return None
 
 
 class _TypeActionHandler(ida_kernwin.action_handler_t):
     def update(self, ctx):
-        # the shortcut is global, so enable only in Local Types
-        if ctx.widget_type not in TYPE_WIDGETS and "Local Types" not in (ctx.widget_title or ""):
+        # the shortcut is global, so enable only in Local Types / pseudocode
+        if ctx.widget_type not in TYPE_WIDGETS + (ida_kernwin.BWN_PSEUDOCODE,) and "Local Types" not in (ctx.widget_title or ""):
             return ida_kernwin.AST_DISABLE_FOR_WIDGET
         if _struct_ref(ctx) is not None:
             return ida_kernwin.AST_ENABLE_FOR_WIDGET
@@ -167,7 +206,7 @@ def _strip_cmt_prefix(text):
     return "\n".join(re.sub(r"^\s*//\s?", "", line) for line in text.split("\n"))
 
 
-class EditTypeCommentHandler(_TypeActionHandler):
+class EditPrefixCommentHandler(_TypeActionHandler):
     def activate(self, ctx):
         tif = _struct_ref(ctx)
         if tif is None:
@@ -175,7 +214,7 @@ class EditTypeCommentHandler(_TypeActionHandler):
         name = tif.get_type_name()
         cur = tif.get_type_cmt() or ""
         # one-line input: real newlines are shown/typed as a literal "\n"
-        new = ida_kernwin.ask_str(cur.replace("\n", "\\n"), ida_kernwin.HIST_CMT, f'Set "type" comment for {name}:')
+        new = ida_kernwin.ask_str(cur.replace("\n", "\\n"), ida_kernwin.HIST_CMT, f'"prefix" comment:')
         if new is None:
             return 0
         new = new.replace("\\n", "\n")
@@ -240,9 +279,16 @@ def eval_int_expr(text):
 
 class SetStructSizeHandler(_TypeActionHandler):
     def update(self, ctx):
-        if ctx.widget_type not in TYPE_WIDGETS and "Local Types" not in (ctx.widget_title or ""):
+        # the shortcut is global, so enable only in Local Types / pseudocode
+        if ctx.widget_type not in TYPE_WIDGETS + (ida_kernwin.BWN_PSEUDOCODE,) and "Local Types" not in (ctx.widget_title or ""):
             return ida_kernwin.AST_DISABLE_FOR_WIDGET
-        return ida_kernwin.AST_ENABLE_FOR_WIDGET if _selected_struct_tifs(ctx) else ida_kernwin.AST_DISABLE_FOR_WIDGET
+        res = ida_kernwin.AST_ENABLE_FOR_WIDGET if _selected_struct_tifs(ctx) else ida_kernwin.AST_DISABLE_FOR_WIDGET
+        if ctx.widget_type == ida_kernwin.BWN_PSEUDOCODE and res != getattr(self, "_dbg_last", None):  # TEMP DEBUG
+            self._dbg_last = res
+            t = _pseudocode_tinfo(ctx)
+            vu = ida_hexrays.get_widget_vdui(ctx.widget)
+            print("[medigate][dbg] set-size update -> %s; tif=%s; citype=%s" % (res, t, vu.item.citype if vu else None))
+        return res
 
     def activate(self, ctx):
         tifs = _selected_struct_tifs(ctx)
@@ -258,7 +304,7 @@ class SetStructSizeHandler(_TypeActionHandler):
         what = tifs[0].get_type_name() if len(tifs) == 1 else f"{len(tifs)} types"
         default = f"0x{cur:X}" if cur is not None else ""
         cur_txt = f"0x{cur:X}" if cur is not None else "mixed"
-        answer = ida_kernwin.ask_str(default, 0, f"New size for {what} (current: {cur_txt}; expressions allowed)")
+        answer = ida_kernwin.ask_str(default, 0, f"New size (current: {cur_txt})")
         if not answer:
             return 0
         try:
@@ -273,6 +319,10 @@ class SetStructSizeHandler(_TypeActionHandler):
             old = cur_size(tif)
             res = cpp_utils.set_struct_size(name, new_size)
             print(f"[+] {name}: size 0x{old:X} -> 0x{res:X}")
+        if ctx.widget_type == ida_kernwin.BWN_PSEUDOCODE:
+            vu = ida_hexrays.get_widget_vdui(ctx.widget)
+            if vu is not None:
+                vu.refresh_view(True)
         return 1
 
 
@@ -283,8 +333,9 @@ class CPPPopupHooks(ida_kernwin.UI_Hooks):
         super().__init__()
         for name, label, handler, shortcut in (
             (SET_SIZE_ACTION, "Set size...", SetStructSizeHandler(), "Alt+S"),
-            (EDIT_CMT_ACTION, 'Set "type" comment...', EditTypeCommentHandler(), "Alt+/"),
-            (EDIT_CMT_ACTION_ALT, 'Set "type" comment... (Option+/)', EditTypeCommentHandler(), "÷"),
+            (SET_SIZE_ACTION_ALT, "Set size... (Option+S)", SetStructSizeHandler(), "ß"),
+            (EDIT_CMT_ACTION, 'Set "prefix" comment...', EditPrefixCommentHandler(), "Alt+/"),
+            (EDIT_CMT_ACTION_ALT, 'Set "prefix" comment... (Option+/)', EditPrefixCommentHandler(), "÷"),
         ):
             ida_kernwin.register_action(
                 ida_kernwin.action_desc_t(name, label, handler, shortcut)

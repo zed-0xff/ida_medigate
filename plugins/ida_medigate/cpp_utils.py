@@ -1443,6 +1443,36 @@ def _process_related_class_functions(related_class_tif, member_offset,
     return func_rename_list
 
 
+def make_default_func_ptr(class_name=None):
+    """Build the placeholder vtable slot type: ``int (__thiscall *)(<class_name> *this)``.
+
+    Built with tinfo_t/func_type_data_t instead of parsing a C declaration, so it does
+    not depend on the configured source parser (legacy or clang). Without a usable
+    ``class_name`` it is ``void (*)(void)``.
+    """
+    ftd = ida_typeinf.func_type_data_t()
+    this_ptr = utils.get_typeinf_ptr(class_name) if class_name else None
+    if this_ptr is not None and class_name and ida_typeinf.tinfo_t(name=class_name).empty():
+        this_ptr = None  # class struct does not exist (yet)
+    if this_ptr is not None:
+        ftd.rettype = ida_typeinf.tinfo_t(ida_typeinf.BTF_INT)
+        ftd.cc = ida_typeinf.CM_CC_THISCALL
+        arg = ida_typeinf.funcarg_t()
+        arg.name = "this"
+        arg.type = this_ptr
+        ftd.push_back(arg)
+    else:
+        ftd.rettype = ida_typeinf.tinfo_t(ida_typeinf.BTF_VOID)
+        ftd.cc = ida_typeinf.CM_CC_UNKNOWN
+    func_tif = ida_typeinf.tinfo_t()
+    if not func_tif.create_func(ftd):
+        return None
+    ptr_tif = ida_typeinf.tinfo_t()
+    if not ptr_tif.create_ptr(func_tif):
+        return None
+    return ptr_tif
+
+
 def update_vtable_struct(
     functions_ea,
     vtable_struct,
@@ -1506,22 +1536,13 @@ def update_vtable_struct(
             update_func_this(func, this_type, ida_typeinf.TINFO_GUESSED, overwrite=overwrite)
             func_ptr = utils.get_typeinf_ptr(utils.get_func_tinfo(func))
         else:
-            # Parse function pointer declaration properly using idc_parse_decl
-            func_ptr_decl = f"int (__thiscall *)({class_name} *this)"
-            til = ida_typeinf.get_idati()
-            parsed = ida_typeinf.idc_parse_decl(til, func_ptr_decl + ";", 1)
-            if parsed:
-                func_ptr = ida_typeinf.tinfo_t()
-                if not func_ptr.deserialize(til, parsed[1], None, None):
-                    func_ptr = ida_typeinf.tinfo_t("void (*)(void)")
-            else:
-                func_ptr = ida_typeinf.tinfo_t("void (*)(void)")
+            func_ptr = make_default_func_ptr(class_name)
 
+        if func_ptr is None or func_ptr.empty():
+            func_ptr = make_default_func_ptr(class_name) or make_default_func_ptr()
         if add_dummy_member:
             utils.add_to_struct(vtable_struct, "dummy_%d" % dummy_i, func_ptr)
             dummy_i += 1
-        if not func_ptr:
-            func_ptr = ida_typeinf.tinfo_t("void (*)(void)")
         if function_count == 0:
             # We did an hack for vtables contained in union vtable with one dummy member
             _, ptr_member = utils.add_to_struct(
@@ -1831,6 +1852,26 @@ def make_vtable(
     _get_vtable_line=get_vtable_line,
     overwrite=False,
 ):
+    """
+    Create (or update) the vtable struct of a class from a range of vtable lines
+
+    Gets or creates the class struct and its <class>_vtable struct, optionally
+    resizes the class, then adds one member per function pointer in the vtable.
+
+    :param class_name: class name; an int is taken as struct_size (class named C<hex size>)
+    :param struct_size: class size in bytes (a str here is taken as parent_name)
+    :param vtable_ea: first vtable entry; with no vtable_ea/vtable_ea_stop the
+                      selection or current line is used
+    :param vtable_ea_stop: end of the vtable (exclusive)
+    :param offset_in_class: byte offset of the vtable pointer in the class
+                            (secondary vtables)
+    :param parent_name: base class whose vtable this one extends
+    :param add_func_this: retype the functions' 'this' argument to the class pointer
+    :param overwrite: overwrite vtable members that already exist
+
+    :param _get_vtable_line: callback yielding the vtable entries (internal hook
+                             for RTTI parsers with a different vtable layout)
+    """
     if isinstance(class_name, int) and struct_size is None:
         struct_size = class_name
         class_name = "C" + format(struct_size, "X")
